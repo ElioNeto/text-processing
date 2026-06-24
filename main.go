@@ -16,7 +16,14 @@ import (
 
 func makeHash(input string) string {
 	h := sha256.Sum256([]byte(input))
-	return fmt.Sprintf("%x", h[:8]) // 16 chars
+	return fmt.Sprintf("%x", h[:8])
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 func main() {
@@ -24,12 +31,29 @@ func main() {
 		log.Fatal("Erro ao carregar .env")
 	}
 
-	// Flags
 	transcriptPath := flag.String("transcript", "", "Caminho para transcrição já existente (pula download/extração)")
+	noGroq := flag.Bool("no-groq", false, "Forçar uso do Whisper local, ignorar Groq")
 	flag.Parse()
 
 	if err := os.MkdirAll("output", 0755); err != nil {
 		log.Fatal("Erro ao criar pasta output:", err)
+	}
+
+	// Arquivos temporários para cleanup manual
+	var tempFiles []string
+
+	cleanup := func() {
+		if len(tempFiles) > 0 {
+			fmt.Println("Limpando arquivos temporários...")
+			for _, f := range tempFiles {
+				os.Remove(f)
+			}
+		}
+	}
+
+	fatal := func(v ...any) {
+		cleanup()
+		log.Fatal(v...)
 	}
 
 	var texto string
@@ -39,14 +63,14 @@ func main() {
 		fmt.Printf("Carregando transcrição de %s...\n", *transcriptPath)
 		data, err := os.ReadFile(*transcriptPath)
 		if err != nil {
-			log.Fatal("Erro ao ler transcrição:", err)
+			fatal("Erro ao ler transcrição:", err)
 		}
 		texto = string(data)
 
 	} else {
 		// Modo: pipeline completo
 		if flag.NArg() < 1 {
-			log.Fatal("Uso: go run main.go <caminho-do-video-ou-url>\n       go run main.go --transcript output/abc123_transcript.txt")
+			log.Fatal("Uso:\n  go run main.go <caminho-do-video-ou-url>\n  go run main.go --transcript output/abc123_transcript.txt")
 		}
 
 		entrada := flag.Arg(0)
@@ -56,87 +80,80 @@ func main() {
 		audioPath := fmt.Sprintf("output/%s_audio.wav", hash)
 		transcriptFile := fmt.Sprintf("output/%s_transcript.txt", hash)
 
-		// Cleanup de arquivos temporários ao final
-		defer func() {
-			fmt.Println("Limpando arquivos temporários...")
-			os.Remove(videoPath)
-			os.Remove(audioPath)
-			// Limpa chunks
-			for i := 0; ; i += 600 {
-				chunk := fmt.Sprintf("output/%s_chunk_%d.wav", hash, i)
-				if _, err := os.Stat(chunk); os.IsNotExist(err) {
-					break
-				}
-				os.Remove(chunk)
-			}
-		}()
+		tempFiles = append(tempFiles, videoPath, audioPath)
 
 		// 1. Download se for URL
 		if downloader.IsURL(entrada) {
 			fmt.Println("Baixando vídeo...")
 			if err := downloader.Download(entrada, videoPath); err != nil {
-				log.Fatal(err)
+				fatal(err)
 			}
 		} else {
 			videoPath = entrada
+			// Arquivo local não entra no cleanup
+			tempFiles = tempFiles[:len(tempFiles)-1]
 		}
 
 		// 2. Extrair áudio
 		fmt.Println("Extraindo áudio...")
 		if err := audio.Extract(videoPath, audioPath); err != nil {
-			log.Fatal(err)
+			fatal(err)
 		}
 
 		// 3. Dividir em chunks de 10 minutos
 		fmt.Println("Dividindo áudio em partes...")
 		chunks, err := audio.SplitAudio(audioPath, 600, hash)
 		if err != nil {
-			log.Fatal(err)
+			fatal(err)
 		}
-		defer audio.CleanupChunks(chunks)
+		tempFiles = append(tempFiles, chunks...)
+
+		// Aviso se o áudio for muito longo
+		totalSegundos := len(chunks) * 600
+		if totalSegundos > 6000 {
+			fmt.Printf("⚠️  Atenção: ~%d segundos de áudio. Pode atingir o rate limit do Groq (7200s/hora).\n", totalSegundos)
+			fmt.Println("   A transcrição fará pausas automáticas se necessário.")
+		}
 
 		// 4. Transcrever
 		fmt.Println("Transcrevendo...")
-		texto, err = transcriber.Transcribe(chunks)
+		texto, err = transcriber.Transcribe(chunks, *noGroq)
 		if err != nil {
-			log.Fatal(err)
+			fatal(err)
 		}
 
 		fmt.Println("\n--- TRANSCRIÇÃO ---")
 		fmt.Println(texto)
 
 		if err := os.WriteFile(transcriptFile, []byte(texto), 0644); err != nil {
-			log.Fatal("Erro ao salvar transcrição:", err)
+			fatal("Erro ao salvar transcrição:", err)
 		}
-		fmt.Printf("Transcrição salva em: %s\n", transcriptFile)
+		fmt.Printf("\nTranscrição salva em: %s\n", transcriptFile)
 	}
 
 	// 5. Processar texto
 	fmt.Println("\nProcessando texto...")
 	resultado, err := processor.Process(texto)
 	if err != nil {
-		log.Fatal(err)
+		fatal(err)
 	}
 
-	// Monta conteúdo do resultado com modelo usado
+	// Monta conteúdo com modelo usado
 	conteudo := fmt.Sprintf("**Modelo usado:** `%s`\n\n---\n\n%s", resultado.Model, resultado.Content)
 
 	fmt.Println("\n--- RESULTADO ---")
 	fmt.Println(conteudo)
 
-	// Hash para nomear resultado (usa hash do texto se veio de --transcript)
+	// Hash baseado no início do texto para nomear o resultado
 	hash := makeHash(texto[:min(64, len(texto))])
 	resultFile := fmt.Sprintf("output/%s_result.md", hash)
 
 	if err := os.WriteFile(resultFile, []byte(conteudo), 0644); err != nil {
-		log.Fatal("Erro ao salvar resultado:", err)
+		fatal("Erro ao salvar resultado:", err)
 	}
-	fmt.Printf("Resultado salvo em: %s\n", resultFile)
-}
+	fmt.Printf("\nResultado salvo em: %s\n", resultFile)
 
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
+	// Limpeza final
+	cleanup()
+	fmt.Println("Concluído!")
 }

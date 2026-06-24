@@ -31,7 +31,7 @@ func Process(text string) (Result, error) {
 				Messages: []openai.ChatCompletionMessage{
 					{
 						Role:    "system",
-						Content: "Você é um assistente que resume transcrições de vídeos em tópicos claros e objetivos em português.",
+						Content: "Você é um assistente que analisa transcrições de vídeos e gera roteiros para videos em tópicos claros e objetivos em português.",
 					},
 					{
 						Role:    "user",
