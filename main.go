@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"time"
 
 	"github.com/elioneto/text-processing/internal/audio"
 	"github.com/elioneto/text-processing/internal/downloader"
@@ -26,6 +27,85 @@ func min(a, b int) int {
 	return b
 }
 
+func processVideo(entrada, videoTitle string, noGroq bool, groqRetries int, groqWait int, chunkDelaySec int, procRetries int, chunkSec int) error {
+	hash := makeHash(entrada)
+
+	videoPath := fmt.Sprintf("output/%s_video.mp4", hash)
+	audioPath := fmt.Sprintf("output/%s_audio.wav", hash)
+	transcriptFile := fmt.Sprintf("output/%s_transcript.txt", hash)
+
+	var tempFiles []string
+
+	if downloader.IsURL(entrada) {
+		fmt.Println("Baixando vídeo...")
+		if err := downloader.Download(entrada, videoPath); err != nil {
+			return fmt.Errorf("erro no download: %w", err)
+		}
+		tempFiles = append(tempFiles, videoPath, audioPath)
+	} else {
+		videoPath = entrada
+		tempFiles = append(tempFiles, audioPath)
+	}
+
+	defer func() {
+		for _, f := range tempFiles {
+			os.Remove(f)
+		}
+	}()
+
+	fmt.Println("Extraindo áudio...")
+	if err := audio.Extract(videoPath, audioPath); err != nil {
+		return fmt.Errorf("erro na extração de áudio: %w", err)
+	}
+
+	fmt.Println("Dividindo áudio em partes...")
+	chunks, err := audio.SplitAudio(audioPath, chunkSec, hash)
+	if err != nil {
+		return fmt.Errorf("erro ao dividir áudio: %w", err)
+	}
+	tempFiles = append(tempFiles, chunks...)
+
+	totalSegundos := len(chunks) * chunkSec
+	if totalSegundos > 6000 {
+		fmt.Printf("  Atenção: ~%d segundos de áudio.\n", totalSegundos)
+	}
+
+	fmt.Println("Transcrevendo...")
+	texto, err := transcriber.Transcribe(chunks, noGroq, groqRetries, groqWait, chunkDelaySec)
+	if err != nil {
+		return fmt.Errorf("erro na transcrição: %w", err)
+	}
+
+	fmt.Println("\n--- TRANSCRIÇÃO ---")
+	fmt.Println(texto)
+
+	if err := os.WriteFile(transcriptFile, []byte(texto), 0644); err != nil {
+		return fmt.Errorf("erro ao salvar transcrição: %w", err)
+	}
+	fmt.Printf("Transcrição salva em: %s\n", transcriptFile)
+
+	fmt.Println("\nProcessando texto...")
+	resultado, err := processor.Process(texto, procRetries)
+	if err != nil {
+		return fmt.Errorf("erro no processamento: %w", err)
+	}
+
+	conteudo := fmt.Sprintf("**Modelo usado:** `%s`\n\n---\n\n%s", resultado.Model, resultado.Content)
+
+	fmt.Println("\n--- RESULTADO ---")
+	fmt.Println(conteudo)
+
+	contentHash := makeHash(texto[:min(64, len(texto))])
+	resultFile := fmt.Sprintf("output/%s_result.md", contentHash)
+
+	if err := os.WriteFile(resultFile, []byte(conteudo), 0644); err != nil {
+		return fmt.Errorf("erro ao salvar resultado: %w", err)
+	}
+	fmt.Printf("Resultado salvo em: %s\n", resultFile)
+
+	return nil
+}
+
 func main() {
 	if err := godotenv.Load(); err != nil {
 		log.Fatal("Erro ao carregar .env")
@@ -33,127 +113,93 @@ func main() {
 
 	transcriptPath := flag.String("transcript", "", "Caminho para transcrição já existente (pula download/extração)")
 	noGroq := flag.Bool("no-groq", false, "Forçar uso do Whisper local, ignorar Groq")
+	limit := flag.Int("limit", 0, "Limitar número de vídeos processados de um canal (0 = todos)")
+	delay := flag.Int("delay", 30, "Segundos de espera entre vídeos de um canal")
+	groqRetries := flag.Int("groq-retries", transcriber.DefaultGroqRetries, "Número de tentativas da API Groq")
+	groqWait := flag.Int("groq-wait", transcriber.DefaultGroqWaitSec, "Segundos de espera entre retentativas do Groq")
+	chunkDelay := flag.Int("chunk-delay", transcriber.DefaultChunkDelaySec, "Segundos de espera entre chunks de áudio")
+	procRetries := flag.Int("proc-retries", processor.DefaultProcRetries, "Número de tentativas do processador OpenRouter")
+	chunkSeconds := flag.Int("chunk-seconds", 600, "Duração de cada chunk de áudio em segundos")
 	flag.Parse()
 
 	if err := os.MkdirAll("output", 0755); err != nil {
 		log.Fatal("Erro ao criar pasta output:", err)
 	}
 
-	// Arquivos temporários para cleanup manual
-	var tempFiles []string
-
-	cleanup := func() {
-		if len(tempFiles) > 0 {
-			fmt.Println("Limpando arquivos temporários...")
-			for _, f := range tempFiles {
-				os.Remove(f)
-			}
-		}
-	}
-
-	fatal := func(v ...any) {
-		cleanup()
-		log.Fatal(v...)
-	}
-
-	var texto string
-
-	// Modo: processar transcrição existente
 	if *transcriptPath != "" {
 		fmt.Printf("Carregando transcrição de %s...\n", *transcriptPath)
 		data, err := os.ReadFile(*transcriptPath)
 		if err != nil {
-			fatal("Erro ao ler transcrição:", err)
-		}
-		texto = string(data)
-
-	} else {
-		// Modo: pipeline completo
-		if flag.NArg() < 1 {
-			log.Fatal("Uso:\n  go run main.go <caminho-do-video-ou-url>\n  go run main.go --transcript output/abc123_transcript.txt")
+			log.Fatal("Erro ao ler transcrição:", err)
 		}
 
-		entrada := flag.Arg(0)
-		hash := makeHash(entrada)
+		fmt.Println("\nProcessando texto...")
+		resultado, err := processor.Process(string(data), *procRetries)
+		if err != nil {
+			log.Fatal(err)
+		}
 
-		videoPath := fmt.Sprintf("output/%s_video.mp4", hash)
-		audioPath := fmt.Sprintf("output/%s_audio.wav", hash)
-		transcriptFile := fmt.Sprintf("output/%s_transcript.txt", hash)
+		conteudo := fmt.Sprintf("**Modelo usado:** `%s`\n\n---\n\n%s", resultado.Model, resultado.Content)
+		fmt.Println("\n--- RESULTADO ---")
+		fmt.Println(conteudo)
 
-		tempFiles = append(tempFiles, videoPath, audioPath)
+		contentHash := makeHash(string(data[:min(64, len(string(data)))]))
+		resultFile := fmt.Sprintf("output/%s_result.md", contentHash)
+		if err := os.WriteFile(resultFile, []byte(conteudo), 0644); err != nil {
+			log.Fatal("Erro ao salvar resultado:", err)
+		}
+		fmt.Printf("Resultado salvo em: %s\n", resultFile)
+		fmt.Println("Concluído!")
+		return
+	}
 
-		// 1. Download se for URL
-		if downloader.IsURL(entrada) {
-			fmt.Println("Baixando vídeo...")
-			if err := downloader.Download(entrada, videoPath); err != nil {
-				fatal(err)
+	if flag.NArg() < 1 {
+		log.Fatal("Uso:\n  go run main.go <video-ou-url>\n  go run main.go <url-do-canal>\n  go run main.go --transcript output/abc123_transcript.txt")
+	}
+
+	entrada := flag.Arg(0)
+
+	if downloader.IsChannelURL(entrada) {
+		channelName, err := downloader.GetChannelName(entrada)
+		if err != nil {
+			log.Fatalf("Erro ao obter nome do canal: %v", err)
+		}
+		fmt.Printf("Canal: %s\n", channelName)
+
+		videos, err := downloader.ListChannelVideos(entrada)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("Encontrados %d vídeos no canal.\n", len(videos))
+
+		if *limit > 0 && *limit < len(videos) {
+			videos = videos[:*limit]
+		}
+
+		for i, video := range videos {
+			fmt.Printf("\n[%d/%d]\n", i+1, len(videos))
+			if err := processVideo(video.URL, video.Title, *noGroq, *groqRetries, *groqWait, *chunkDelay, *procRetries, *chunkSeconds); err != nil {
+				log.Printf("Erro ao processar %q: %v. Pulando...\n", video.Title, err)
+				continue
 			}
+
+			if i < len(videos)-1 {
+				fmt.Printf("\nAguardando %d segundos...\n", *delay)
+				time.Sleep(time.Duration(*delay) * time.Second)
+			}
+		}
+	} else {
+		var title string
+		if downloader.IsURL(entrada) {
+			title = entrada
 		} else {
-			videoPath = entrada
-			// Arquivo local não entra no cleanup
-			tempFiles = tempFiles[:len(tempFiles)-1]
+			title = entrada
 		}
 
-		// 2. Extrair áudio
-		fmt.Println("Extraindo áudio...")
-		if err := audio.Extract(videoPath, audioPath); err != nil {
-			fatal(err)
+		if err := processVideo(entrada, title, *noGroq, *groqRetries, *groqWait, *chunkDelay, *procRetries, *chunkSeconds); err != nil {
+			log.Fatal(err)
 		}
-
-		// 3. Dividir em chunks de 10 minutos
-		fmt.Println("Dividindo áudio em partes...")
-		chunks, err := audio.SplitAudio(audioPath, 600, hash)
-		if err != nil {
-			fatal(err)
-		}
-		tempFiles = append(tempFiles, chunks...)
-
-		// Aviso se o áudio for muito longo
-		totalSegundos := len(chunks) * 600
-		if totalSegundos > 6000 {
-			fmt.Printf("⚠️  Atenção: ~%d segundos de áudio. Pode atingir o rate limit do Groq (7200s/hora).\n", totalSegundos)
-			fmt.Println("   A transcrição fará pausas automáticas se necessário.")
-		}
-
-		// 4. Transcrever
-		fmt.Println("Transcrevendo...")
-		texto, err = transcriber.Transcribe(chunks, *noGroq)
-		if err != nil {
-			fatal(err)
-		}
-
-		fmt.Println("\n--- TRANSCRIÇÃO ---")
-		fmt.Println(texto)
-
-		if err := os.WriteFile(transcriptFile, []byte(texto), 0644); err != nil {
-			fatal("Erro ao salvar transcrição:", err)
-		}
-		fmt.Printf("\nTranscrição salva em: %s\n", transcriptFile)
 	}
 
-	// 5. Processar texto
-	fmt.Println("\nProcessando texto...")
-	resultado, err := processor.Process(texto)
-	if err != nil {
-		fatal(err)
-	}
-
-	// Monta conteúdo com modelo usado
-	conteudo := fmt.Sprintf("**Modelo usado:** `%s`\n\n---\n\n%s", resultado.Model, resultado.Content)
-
-	fmt.Println("\n--- RESULTADO ---")
-	fmt.Println(conteudo)
-
-	// Hash baseado no início do texto para nomear o resultado
-	hash := makeHash(texto[:min(64, len(texto))])
-	resultFile := fmt.Sprintf("output/%s_result.md", hash)
-
-	if err := os.WriteFile(resultFile, []byte(conteudo), 0644); err != nil {
-		fatal("Erro ao salvar resultado:", err)
-	}
-	fmt.Printf("\nResultado salvo em: %s\n", resultFile)
-
-	// Limpeza final
-	cleanup()
-	fmt.Println("Concluído!")
+	fmt.Println("\nConcluído!")
 }

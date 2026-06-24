@@ -9,12 +9,14 @@ import (
 	openai "github.com/sashabaranov/go-openai"
 )
 
+const DefaultProcRetries = 3
+
 type Result struct {
 	Content string
 	Model   string
 }
 
-func Process(text string) (Result, error) {
+func Process(text string, retries int) (Result, error) {
 	config := openai.DefaultConfig(os.Getenv("OPENROUTER_API_KEY"))
 	config.BaseURL = "https://openrouter.ai/api/v1"
 	client := openai.NewClientWithConfig(config)
@@ -24,7 +26,7 @@ func Process(text string) (Result, error) {
 		err  error
 	)
 
-	for attempt := 1; attempt <= 3; attempt++ {
+	for attempt := 1; attempt <= retries; attempt++ {
 		resp, err = client.CreateChatCompletion(context.Background(),
 			openai.ChatCompletionRequest{
 				Model: "openrouter/free",
@@ -48,13 +50,13 @@ func Process(text string) (Result, error) {
 			}, nil
 		}
 
-		fmt.Printf("  Tentativa %d/3 falhou: %v\n", attempt, err)
-		if attempt < 3 {
+		fmt.Printf("  Tentativa %d/%d falhou: %v\n", attempt, retries, err)
+		if attempt < retries {
 			wait := time.Duration(attempt*15) * time.Second
 			fmt.Printf("  Aguardando %v antes de tentar novamente...\n", wait)
 			time.Sleep(wait)
 		}
 	}
 
-	return Result{}, fmt.Errorf("erro no processamento após 3 tentativas: %w", err)
+	return Result{}, fmt.Errorf("erro no processamento após %d tentativas: %w", retries, err)
 }

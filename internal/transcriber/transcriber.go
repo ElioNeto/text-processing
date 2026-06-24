@@ -11,9 +11,15 @@ import (
 	openai "github.com/sashabaranov/go-openai"
 )
 
-func transcribeWithGroq(client *openai.Client, audioPath string) (string, error) {
+const (
+	DefaultGroqRetries   = 3
+	DefaultGroqWaitSec   = 120
+	DefaultChunkDelaySec = 5
+)
+
+func transcribeWithGroq(client *openai.Client, audioPath string, retries int, waitSec int) (string, error) {
 	var err error
-	for attempt := 1; attempt <= 3; attempt++ {
+	for attempt := 1; attempt <= retries; attempt++ {
 		var resp openai.AudioResponse
 		resp, err = client.CreateTranscription(context.Background(),
 			openai.AudioRequest{
@@ -27,14 +33,14 @@ func transcribeWithGroq(client *openai.Client, audioPath string) (string, error)
 		}
 
 		if strings.Contains(err.Error(), "429") {
-			fmt.Printf("  Rate limit do Groq. Aguardando 2 minutos (tentativa %d/3)...\n", attempt)
-			time.Sleep(2 * time.Minute)
+			fmt.Printf("  Rate limit do Groq. Aguardando %d segundos (tentativa %d/%d)...\n", waitSec, attempt, retries)
+			time.Sleep(time.Duration(waitSec) * time.Second)
 			continue
 		}
 
 		return "", err
 	}
-	return "", fmt.Errorf("groq falhou após 3 tentativas: %w", err)
+	return "", fmt.Errorf("groq falhou após %d tentativas: %w", retries, err)
 }
 
 func transcribeWithWhisperLocal(audioPath string) (string, error) {
@@ -58,8 +64,8 @@ func transcribeWithWhisperLocal(audioPath string) (string, error) {
 	return strings.TrimSpace(string(data)), nil
 }
 
-func transcribeFile(client *openai.Client, audioPath string) (string, error) {
-	texto, err := transcribeWithGroq(client, audioPath)
+func transcribeFile(client *openai.Client, audioPath string, groqRetries int, groqWaitSec int) (string, error) {
+	texto, err := transcribeWithGroq(client, audioPath, groqRetries, groqWaitSec)
 	if err == nil {
 		return texto, nil
 	}
@@ -68,7 +74,7 @@ func transcribeFile(client *openai.Client, audioPath string) (string, error) {
 	return transcribeWithWhisperLocal(audioPath)
 }
 
-func Transcribe(audioPaths []string, forceLocal bool) (string, error) {
+func Transcribe(audioPaths []string, forceLocal bool, groqRetries int, groqWaitSec int, chunkDelaySec int) (string, error) {
 	config := openai.DefaultConfig(os.Getenv("GROQ_API_KEY"))
 	config.BaseURL = "https://api.groq.com/openai/v1"
 	client := openai.NewClientWithConfig(config)
@@ -82,7 +88,7 @@ func Transcribe(audioPaths []string, forceLocal bool) (string, error) {
 		if forceLocal {
 			texto, err = transcribeWithWhisperLocal(path)
 		} else {
-			texto, err = transcribeFile(client, path)
+			texto, err = transcribeFile(client, path, groqRetries, groqWaitSec)
 		}
 		if err != nil {
 			return "", fmt.Errorf("erro na transcrição do chunk %s: %w", path, err)
@@ -90,8 +96,8 @@ func Transcribe(audioPaths []string, forceLocal bool) (string, error) {
 		partes = append(partes, texto)
 
 		if i < len(audioPaths)-1 {
-			fmt.Println("  Aguardando 5s antes do próximo chunk...")
-			time.Sleep(5 * time.Second)
+			fmt.Printf("  Aguardando %ds antes do próximo chunk...\n", chunkDelaySec)
+			time.Sleep(time.Duration(chunkDelaySec) * time.Second)
 		}
 	}
 	return strings.Join(partes, " "), nil
