@@ -9,7 +9,7 @@ import (
 	openai "github.com/sashabaranov/go-openai"
 )
 
-const DefaultProcRetries = 3
+const DefaultProcRetries = 5
 
 type Result struct {
 	Content string

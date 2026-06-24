@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	DefaultGroqRetries   = 3
-	DefaultGroqWaitSec   = 120
+	DefaultGroqRetries   = 2
+	DefaultGroqWaitSec   = 60
 	DefaultChunkDelaySec = 5
 )
 
