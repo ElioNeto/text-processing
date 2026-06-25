@@ -12,9 +12,11 @@ import (
 )
 
 const (
-	DefaultGroqRetries   = 2
-	DefaultGroqWaitSec   = 60
-	DefaultChunkDelaySec = 5
+	DefaultGroqRetries    = 2
+	DefaultGroqWaitSec    = 60
+	DefaultChunkDelaySec  = 5
+	DefaultWhisperModel   = "tiny"
+	DefaultWhisperFP16    = true
 )
 
 func transcribeWithGroq(client *openai.Client, audioPath string, retries int, waitSec int) (string, error) {
@@ -43,15 +45,19 @@ func transcribeWithGroq(client *openai.Client, audioPath string, retries int, wa
 	return "", fmt.Errorf("groq falhou após %d tentativas: %w", retries, err)
 }
 
-func transcribeWithWhisperLocal(audioPath string) (string, error) {
-	fmt.Println("  Usando Whisper local como fallback...")
-	out, err := exec.Command("/tmp/whisper-venv/bin/whisper", audioPath,
+func transcribeWithWhisperLocal(audioPath string, model string, fp16 bool) (string, error) {
+	fmt.Printf("  Usando Whisper local (modelo %s, fp16=%v)...\n", model, fp16)
+	args := []string{
+		audioPath,
 		"--language", "pt",
-		"--model", "small",
-		"--device", "cpu",
+		"--model", model,
 		"--output_format", "txt",
 		"--output_dir", "output",
-	).CombinedOutput()
+	}
+	if !fp16 {
+		args = append(args, "--fp16", "False")
+	}
+	out, err := exec.Command("/tmp/whisper-venv/bin/whisper", args...).CombinedOutput()
 
 	txtPath := strings.TrimSuffix(audioPath, ".wav") + ".txt"
 
@@ -70,17 +76,17 @@ func transcribeWithWhisperLocal(audioPath string) (string, error) {
 	return strings.TrimSpace(string(data)), nil
 }
 
-func transcribeFile(client *openai.Client, audioPath string, groqRetries int, groqWaitSec int) (string, error) {
+func transcribeFile(client *openai.Client, audioPath string, groqRetries int, groqWaitSec int, whisperModel string, whisperFP16 bool) (string, error) {
 	texto, err := transcribeWithGroq(client, audioPath, groqRetries, groqWaitSec)
 	if err == nil {
 		return texto, nil
 	}
 
 	fmt.Printf("  \u26a0\ufe0f  Groq indispon\u00edvel (%v). Tentando Whisper local...\n", err)
-	return transcribeWithWhisperLocal(audioPath)
+	return transcribeWithWhisperLocal(audioPath, whisperModel, whisperFP16)
 }
 
-func Transcribe(audioPaths []string, forceLocal bool, groqRetries int, groqWaitSec int, chunkDelaySec int) (string, error) {
+func Transcribe(audioPaths []string, forceLocal bool, groqRetries int, groqWaitSec int, chunkDelaySec int, whisperModel string, whisperFP16 bool) (string, error) {
 	config := openai.DefaultConfig(os.Getenv("GROQ_API_KEY"))
 	config.BaseURL = "https://api.groq.com/openai/v1"
 	client := openai.NewClientWithConfig(config)
@@ -92,9 +98,9 @@ func Transcribe(audioPaths []string, forceLocal bool, groqRetries int, groqWaitS
 		var texto string
 		var err error
 		if forceLocal {
-			texto, err = transcribeWithWhisperLocal(path)
+			texto, err = transcribeWithWhisperLocal(path, whisperModel, whisperFP16)
 		} else {
-			texto, err = transcribeFile(client, path, groqRetries, groqWaitSec)
+			texto, err = transcribeFile(client, path, groqRetries, groqWaitSec, whisperModel, whisperFP16)
 		}
 		if err != nil {
 			return "", fmt.Errorf("erro na transcrição do chunk %s: %w", path, err)
