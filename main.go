@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/elioneto/text-processing/internal/audio"
@@ -27,7 +28,7 @@ func min(a, b int) int {
 	return b
 }
 
-func processVideo(entrada, videoTitle string, noGroq bool, groqRetries int, groqWait int, chunkDelaySec int, procRetries int, chunkSec int) error {
+func transcribeVideo(entrada, videoTitle string, noGroq bool, groqRetries int, groqWait int, chunkDelaySec int, chunkSec int) (string, error) {
 	hash := makeHash(entrada)
 
 	videoPath := fmt.Sprintf("output/%s_video.mp4", hash)
@@ -39,7 +40,7 @@ func processVideo(entrada, videoTitle string, noGroq bool, groqRetries int, groq
 	if downloader.IsURL(entrada) {
 		fmt.Println("Baixando vídeo...")
 		if err := downloader.Download(entrada, videoPath); err != nil {
-			return fmt.Errorf("erro no download: %w", err)
+			return "", fmt.Errorf("erro no download: %w", err)
 		}
 		tempFiles = append(tempFiles, videoPath, audioPath)
 	} else {
@@ -55,13 +56,13 @@ func processVideo(entrada, videoTitle string, noGroq bool, groqRetries int, groq
 
 	fmt.Println("Extraindo áudio...")
 	if err := audio.Extract(videoPath, audioPath); err != nil {
-		return fmt.Errorf("erro na extração de áudio: %w", err)
+		return "", fmt.Errorf("erro na extração de áudio: %w", err)
 	}
 
 	fmt.Println("Dividindo áudio em partes...")
 	chunks, err := audio.SplitAudio(audioPath, chunkSec, hash)
 	if err != nil {
-		return fmt.Errorf("erro ao dividir áudio: %w", err)
+		return "", fmt.Errorf("erro ao dividir áudio: %w", err)
 	}
 	tempFiles = append(tempFiles, chunks...)
 
@@ -73,19 +74,23 @@ func processVideo(entrada, videoTitle string, noGroq bool, groqRetries int, groq
 	fmt.Println("Transcrevendo...")
 	texto, err := transcriber.Transcribe(chunks, noGroq, groqRetries, groqWait, chunkDelaySec)
 	if err != nil {
-		return fmt.Errorf("erro na transcrição: %w", err)
+		return "", fmt.Errorf("erro na transcrição: %w", err)
 	}
 
 	fmt.Println("\n--- TRANSCRIÇÃO ---")
 	fmt.Println(texto)
 
 	if err := os.WriteFile(transcriptFile, []byte(texto), 0644); err != nil {
-		return fmt.Errorf("erro ao salvar transcrição: %w", err)
+		return "", fmt.Errorf("erro ao salvar transcrição: %w", err)
 	}
 	fmt.Printf("Transcrição salva em: %s\n", transcriptFile)
 
+	return texto, nil
+}
+
+func processAndSave(texto string, procRetries int, prompt string) error {
 	fmt.Println("\nProcessando texto...")
-	resultado, err := processor.Process(texto, procRetries)
+	resultado, err := processor.Process(texto, procRetries, prompt)
 	if err != nil {
 		return fmt.Errorf("erro no processamento: %w", err)
 	}
@@ -106,6 +111,14 @@ func processVideo(entrada, videoTitle string, noGroq bool, groqRetries int, groq
 	return nil
 }
 
+func processVideo(entrada, videoTitle string, noGroq bool, groqRetries int, groqWait int, chunkDelaySec int, procRetries int, chunkSec int, prompt string) error {
+	texto, err := transcribeVideo(entrada, videoTitle, noGroq, groqRetries, groqWait, chunkDelaySec, chunkSec)
+	if err != nil {
+		return err
+	}
+	return processAndSave(texto, procRetries, prompt)
+}
+
 func main() {
 	if err := godotenv.Load(); err != nil {
 		log.Fatal("Erro ao carregar .env")
@@ -120,6 +133,8 @@ func main() {
 	chunkDelay := flag.Int("chunk-delay", transcriber.DefaultChunkDelaySec, "Segundos de espera entre chunks de áudio")
 	procRetries := flag.Int("proc-retries", processor.DefaultProcRetries, "Número de tentativas do processador OpenRouter")
 	chunkSeconds := flag.Int("chunk-seconds", 600, "Duração de cada chunk de áudio em segundos")
+	prompt := flag.String("prompt", "", "Prompt do sistema para processar as transcrições (opcional)")
+	merge := flag.Bool("merge", false, "Combinar todos os vídeos de canal/playlist em um único contexto")
 	flag.Parse()
 
 	if err := os.MkdirAll("output", 0755); err != nil {
@@ -133,59 +148,83 @@ func main() {
 			log.Fatal("Erro ao ler transcrição:", err)
 		}
 
-		fmt.Println("\nProcessando texto...")
-		resultado, err := processor.Process(string(data), *procRetries)
-		if err != nil {
+		if err := processAndSave(string(data), *procRetries, *prompt); err != nil {
 			log.Fatal(err)
 		}
 
-		conteudo := fmt.Sprintf("**Modelo usado:** `%s`\n\n---\n\n%s", resultado.Model, resultado.Content)
-		fmt.Println("\n--- RESULTADO ---")
-		fmt.Println(conteudo)
-
-		contentHash := makeHash(string(data[:min(64, len(string(data)))]))
-		resultFile := fmt.Sprintf("output/%s_result.md", contentHash)
-		if err := os.WriteFile(resultFile, []byte(conteudo), 0644); err != nil {
-			log.Fatal("Erro ao salvar resultado:", err)
-		}
-		fmt.Printf("Resultado salvo em: %s\n", resultFile)
 		fmt.Println("Concluído!")
 		return
 	}
 
 	if flag.NArg() < 1 {
-		log.Fatal("Uso:\n  go run main.go <video-ou-url>\n  go run main.go <url-do-canal>\n  go run main.go --transcript output/abc123_transcript.txt")
+		log.Fatal("Uso:\n  go run main.go <video-ou-url>\n  go run main.go <url-do-canal-ou-playlist>\n  go run main.go --transcript output/abc123_transcript.txt")
 	}
 
 	entrada := flag.Arg(0)
 
-	if downloader.IsChannelURL(entrada) {
-		channelName, err := downloader.GetChannelName(entrada)
-		if err != nil {
-			log.Fatalf("Erro ao obter nome do canal: %v", err)
+	if downloader.IsChannelURL(entrada) || downloader.IsPlaylistURL(entrada) {
+		if downloader.IsChannelURL(entrada) {
+			nome, err := downloader.GetChannelName(entrada)
+			if err != nil {
+				log.Fatalf("Erro ao obter nome do canal: %v", err)
+			}
+			fmt.Printf("Canal: %s\n", nome)
+		} else {
+			nome, err := downloader.GetPlaylistName(entrada)
+			if err != nil {
+				log.Fatalf("Erro ao obter nome da playlist: %v", err)
+			}
+			fmt.Printf("Playlist: %s\n", nome)
 		}
-		fmt.Printf("Canal: %s\n", channelName)
 
 		videos, err := downloader.ListChannelVideos(entrada)
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("Encontrados %d vídeos no canal.\n", len(videos))
+		fmt.Printf("Encontrados %d vídeos.\n", len(videos))
 
 		if *limit > 0 && *limit < len(videos) {
 			videos = videos[:*limit]
 		}
 
-		for i, video := range videos {
-			fmt.Printf("\n[%d/%d]\n", i+1, len(videos))
-			if err := processVideo(video.URL, video.Title, *noGroq, *groqRetries, *groqWait, *chunkDelay, *procRetries, *chunkSeconds); err != nil {
-				log.Printf("Erro ao processar %q: %v. Pulando...\n", video.Title, err)
-				continue
+		if *merge {
+			// Modo merge: transcreve todos, processa junto
+			var transcripts []string
+			for i, video := range videos {
+				fmt.Printf("\n[%d/%d] Transcrevendo: %s\n", i+1, len(videos), video.Title)
+				texto, err := transcribeVideo(video.URL, video.Title, *noGroq, *groqRetries, *groqWait, *chunkDelay, *chunkSeconds)
+				if err != nil {
+					log.Printf("Erro ao transcrever %q: %v. Pulando...\n", video.Title, err)
+					continue
+				}
+				transcripts = append(transcripts, fmt.Sprintf("### Vídeo: %s\n\n%s", video.Title, texto))
+
+				if i < len(videos)-1 {
+					fmt.Printf("\nAguardando %d segundos...\n", *delay)
+					time.Sleep(time.Duration(*delay) * time.Second)
+				}
 			}
 
-			if i < len(videos)-1 {
-				fmt.Printf("\nAguardando %d segundos...\n", *delay)
-				time.Sleep(time.Duration(*delay) * time.Second)
+			if len(transcripts) == 0 {
+				log.Fatal("Nenhum vídeo foi transcrito com sucesso.")
+			}
+
+			textoUnico := strings.Join(transcripts, "\n\n---\n\n")
+			if err := processAndSave(textoUnico, *procRetries, *prompt); err != nil {
+				log.Fatal(err)
+			}
+		} else {
+			for i, video := range videos {
+				fmt.Printf("\n[%d/%d]\n", i+1, len(videos))
+				if err := processVideo(video.URL, video.Title, *noGroq, *groqRetries, *groqWait, *chunkDelay, *procRetries, *chunkSeconds, *prompt); err != nil {
+					log.Printf("Erro ao processar %q: %v. Pulando...\n", video.Title, err)
+					continue
+				}
+
+				if i < len(videos)-1 {
+					fmt.Printf("\nAguardando %d segundos...\n", *delay)
+					time.Sleep(time.Duration(*delay) * time.Second)
+				}
 			}
 		}
 	} else {
@@ -196,7 +235,7 @@ func main() {
 			title = entrada
 		}
 
-		if err := processVideo(entrada, title, *noGroq, *groqRetries, *groqWait, *chunkDelay, *procRetries, *chunkSeconds); err != nil {
+		if err := processVideo(entrada, title, *noGroq, *groqRetries, *groqWait, *chunkDelay, *procRetries, *chunkSeconds, *prompt); err != nil {
 			log.Fatal(err)
 		}
 	}

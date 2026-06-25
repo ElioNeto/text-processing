@@ -48,17 +48,23 @@ func transcribeWithWhisperLocal(audioPath string) (string, error) {
 	out, err := exec.Command("/tmp/whisper-venv/bin/whisper", audioPath,
 		"--language", "pt",
 		"--model", "small",
+		"--device", "cpu",
 		"--output_format", "txt",
 		"--output_dir", "output",
 	).CombinedOutput()
+
+	txtPath := strings.TrimSuffix(audioPath, ".wav") + ".txt"
+
 	if err != nil {
 		return "", fmt.Errorf("whisper local falhou: %w\n%s", err, out)
 	}
 
-	txtPath := strings.TrimSuffix(audioPath, ".wav") + ".txt"
-	data, err := os.ReadFile(txtPath)
-	if err != nil {
-		return "", fmt.Errorf("erro ao ler saída do whisper local: %w", err)
+	data, readErr := os.ReadFile(txtPath)
+	if readErr != nil {
+		// Whisper saiu com código 0 mas não criou o arquivo
+		// (ex.: exceção interna capturada, "Skipping...")
+		msg := strings.TrimSpace(string(out))
+		return "", fmt.Errorf("whisper local não gerou saída:\n%s", msg)
 	}
 	os.Remove(txtPath)
 	return strings.TrimSpace(string(data)), nil

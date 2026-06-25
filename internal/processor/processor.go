@@ -9,14 +9,17 @@ import (
 	openai "github.com/sashabaranov/go-openai"
 )
 
-const DefaultProcRetries = 5
+const (
+	DefaultProcRetries  = 5
+	DefaultSystemPrompt = "Você é um assistente que analisa transcrições de vídeos e gera artigos em português."
+)
 
 type Result struct {
 	Content string
 	Model   string
 }
 
-func Process(text string, retries int) (Result, error) {
+func Process(text string, retries int, systemPrompt string) (Result, error) {
 	config := openai.DefaultConfig(os.Getenv("OPENROUTER_API_KEY"))
 	config.BaseURL = "https://openrouter.ai/api/v1"
 	client := openai.NewClientWithConfig(config)
@@ -26,6 +29,11 @@ func Process(text string, retries int) (Result, error) {
 		err  error
 	)
 
+	sysPrompt := systemPrompt
+	if sysPrompt == "" {
+		sysPrompt = DefaultSystemPrompt
+	}
+
 	for attempt := 1; attempt <= retries; attempt++ {
 		resp, err = client.CreateChatCompletion(context.Background(),
 			openai.ChatCompletionRequest{
@@ -33,7 +41,7 @@ func Process(text string, retries int) (Result, error) {
 				Messages: []openai.ChatCompletionMessage{
 					{
 						Role:    "system",
-						Content: "Você é um assistente que analisa transcrições de vídeos e gera roteiros para videos em tópicos claros e objetivos em português.",
+						Content: sysPrompt,
 					},
 					{
 						Role:    "user",
