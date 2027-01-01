@@ -84,6 +84,9 @@ go run main.go --merge "https://youtube.com/@canal"
 # Prompt customizado
 go run main.go --prompt "Faça um resumo em tópicos" video.mp4
 
+# Até dois chunks por lote no Groq, com a transcrição na ordem do vídeo
+go run main.go --concurrency 2 video.mp4
+
 # Só processar uma transcrição que já existe
 go run main.go --transcript output/abc123_transcript.txt
 ```
@@ -102,9 +105,12 @@ go run main.go --transcript output/abc123_transcript.txt
 | `--groq-retries`  | 2      | Tentativas do Groq em caso de erro       |
 | `--groq-wait`     | 60     | Segundos de espera entre retry do Groq   |
 | `--chunk-seconds` | 600    | Tamanho de cada chunk em segundos        |
-| `--chunk-delay`   | 5      | Segundos entre chunks                    |
+| `--concurrency`   | 1      | Chunks por lote no Groq (1 a 3)          |
+| `--chunk-delay`   | 5      | Segundos entre lotes                     |
 | `--proc-retries`  | 5      | Tentativas do OpenRouter                 |
 | `--transcript`    | —      | Pula download/transcrição, só processa   |
+
+Com o padrão 1, cada parte termina antes da próxima começar. Aumentar a concorrência pode atingir o limite do Groq mais cedo. Cada parte mantém suas próprias tentativas e espera em caso de 429. Com `--no-groq` ou na recuperação de falhas, o Whisper local processa uma parte por vez.
 
 ---
 

@@ -6,17 +6,19 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	openai "github.com/sashabaranov/go-openai"
 )
 
 const (
-	DefaultGroqRetries    = 2
-	DefaultGroqWaitSec    = 60
-	DefaultChunkDelaySec  = 5
-	DefaultWhisperModel   = "tiny"
-	DefaultWhisperFP16    = true
+	MaxConcurrency       = 3
+	DefaultGroqRetries   = 2
+	DefaultGroqWaitSec   = 60
+	DefaultChunkDelaySec = 5
+	DefaultWhisperModel  = "tiny"
+	DefaultWhisperFP16   = true
 )
 
 func transcribeWithGroq(client *openai.Client, audioPath string, retries int, waitSec int) (string, error) {
@@ -76,40 +78,67 @@ func transcribeWithWhisperLocal(audioPath string, model string, fp16 bool) (stri
 	return strings.TrimSpace(string(data)), nil
 }
 
-func transcribeFile(client *openai.Client, audioPath string, groqRetries int, groqWaitSec int, whisperModel string, whisperFP16 bool) (string, error) {
-	texto, err := transcribeWithGroq(client, audioPath, groqRetries, groqWaitSec)
-	if err == nil {
-		return texto, nil
+func Transcribe(audioPaths []string, forceLocal bool, groqRetries int, groqWaitSec int, chunkDelaySec int, whisperModel string, whisperFP16 bool, concurrency int) (string, error) {
+	var groq func(string) (string, error)
+	if !forceLocal {
+		config := openai.DefaultConfig(os.Getenv("GROQ_API_KEY"))
+		config.BaseURL = "https://api.groq.com/openai/v1"
+		client := openai.NewClientWithConfig(config)
+		groq = func(path string) (string, error) {
+			return transcribeWithGroq(client, path, groqRetries, groqWaitSec)
+		}
 	}
-
-	fmt.Printf("  \u26a0\ufe0f  Groq indispon\u00edvel (%v). Tentando Whisper local...\n", err)
-	return transcribeWithWhisperLocal(audioPath, whisperModel, whisperFP16)
+	local := func(path string) (string, error) {
+		return transcribeWithWhisperLocal(path, whisperModel, whisperFP16)
+	}
+	return transcribeChunks(audioPaths, concurrency, chunkDelaySec, groq, local)
 }
 
-func Transcribe(audioPaths []string, forceLocal bool, groqRetries int, groqWaitSec int, chunkDelaySec int, whisperModel string, whisperFP16 bool) (string, error) {
-	config := openai.DefaultConfig(os.Getenv("GROQ_API_KEY"))
-	config.BaseURL = "https://api.groq.com/openai/v1"
-	client := openai.NewClientWithConfig(config)
+// Cada lote respeita a pausa configurada antes de iniciar o próximo.
+func transcribeChunks(paths []string, concurrency, delay int, groq, local func(string) (string, error)) (string, error) {
+	if concurrency < 1 || concurrency > MaxConcurrency {
+		return "", fmt.Errorf("concorrência deve estar entre 1 e %d", MaxConcurrency)
+	}
+	if groq == nil {
+		concurrency = 1
+	}
 
-	var partes []string
-	for i, path := range audioPaths {
-		fmt.Printf("  Transcrevendo parte %d/%d...\n", i+1, len(audioPaths))
+	partes := make([]string, len(paths))
+	var whisper sync.Mutex
+	for inicio := 0; inicio < len(paths); inicio += concurrency {
+		fim := min(inicio+concurrency, len(paths))
+		erros := make([]error, fim-inicio)
+		var wg sync.WaitGroup
+		for i := inicio; i < fim; i++ {
+			fmt.Printf("  Transcrevendo parte %d/%d...\n", i+1, len(paths))
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if groq != nil {
+					texto, err := groq(paths[i])
+					if err == nil {
+						partes[i] = texto
+						return
+					}
+					fmt.Printf("  Groq indisponível na parte %d (%v). Tentando Whisper local...\n", i+1, err)
+				}
 
-		var texto string
-		var err error
-		if forceLocal {
-			texto, err = transcribeWithWhisperLocal(path, whisperModel, whisperFP16)
-		} else {
-			texto, err = transcribeFile(client, path, groqRetries, groqWaitSec, whisperModel, whisperFP16)
+				// Mesmo com várias falhas no Groq, só um Whisper usa a GPU por vez.
+				whisper.Lock()
+				defer whisper.Unlock()
+				partes[i], erros[i-inicio] = local(paths[i])
+			}()
 		}
-		if err != nil {
-			return "", fmt.Errorf("erro na transcrição do chunk %s: %w", path, err)
+		// O chamador apaga os arquivos temporários assim que retornamos.
+		wg.Wait()
+		for i, err := range erros {
+			if err != nil {
+				return "", fmt.Errorf("erro na transcrição do chunk %s: %w", paths[inicio+i], err)
+			}
 		}
-		partes = append(partes, texto)
-
-		if i < len(audioPaths)-1 {
-			fmt.Printf("  Aguardando %ds antes do próximo chunk...\n", chunkDelaySec)
-			time.Sleep(time.Duration(chunkDelaySec) * time.Second)
+		if fim < len(paths) && delay > 0 {
+			fmt.Printf("  Aguardando %ds antes do próximo lote...\n", delay)
+			time.Sleep(time.Duration(delay) * time.Second)
 		}
 	}
 	return strings.Join(partes, " "), nil

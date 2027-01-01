@@ -28,7 +28,7 @@ func min(a, b int) int {
 	return b
 }
 
-func transcribeVideo(entrada, videoTitle string, noGroq bool, groqRetries int, groqWait int, chunkDelaySec int, chunkSec int, whisperModel string, whisperFP16 bool) (string, error) {
+func transcribeVideo(entrada, videoTitle string, noGroq bool, groqRetries int, groqWait int, chunkDelaySec int, chunkSec int, whisperModel string, whisperFP16 bool, concurrency int) (string, error) {
 	hash := makeHash(entrada)
 
 	videoPath := fmt.Sprintf("output/%s_video.mp4", hash)
@@ -72,7 +72,7 @@ func transcribeVideo(entrada, videoTitle string, noGroq bool, groqRetries int, g
 	}
 
 	fmt.Println("Transcrevendo...")
-	texto, err := transcriber.Transcribe(chunks, noGroq, groqRetries, groqWait, chunkDelaySec, whisperModel, whisperFP16)
+	texto, err := transcriber.Transcribe(chunks, noGroq, groqRetries, groqWait, chunkDelaySec, whisperModel, whisperFP16, concurrency)
 	if err != nil {
 		return "", fmt.Errorf("erro na transcrição: %w", err)
 	}
@@ -111,8 +111,8 @@ func processAndSave(texto string, procRetries int, prompt string) error {
 	return nil
 }
 
-func processVideo(entrada, videoTitle string, noGroq bool, groqRetries int, groqWait int, chunkDelaySec int, procRetries int, chunkSec int, prompt string, whisperModel string, whisperFP16 bool) error {
-	texto, err := transcribeVideo(entrada, videoTitle, noGroq, groqRetries, groqWait, chunkDelaySec, chunkSec, whisperModel, whisperFP16)
+func processVideo(entrada, videoTitle string, noGroq bool, groqRetries int, groqWait int, chunkDelaySec int, procRetries int, chunkSec int, prompt string, whisperModel string, whisperFP16 bool, concurrency int) error {
+	texto, err := transcribeVideo(entrada, videoTitle, noGroq, groqRetries, groqWait, chunkDelaySec, chunkSec, whisperModel, whisperFP16, concurrency)
 	if err != nil {
 		return err
 	}
@@ -130,7 +130,8 @@ func main() {
 	delay := flag.Int("delay", 30, "Segundos de espera entre vídeos de um canal")
 	groqRetries := flag.Int("groq-retries", transcriber.DefaultGroqRetries, "Número de tentativas da API Groq")
 	groqWait := flag.Int("groq-wait", transcriber.DefaultGroqWaitSec, "Segundos de espera entre retentativas do Groq")
-	chunkDelay := flag.Int("chunk-delay", transcriber.DefaultChunkDelaySec, "Segundos de espera entre chunks de áudio")
+	concurrency := flag.Int("concurrency", 1, "Chunks simultâneos no Groq (1 a 3); Whisper local sempre usa 1")
+	chunkDelay := flag.Int("chunk-delay", transcriber.DefaultChunkDelaySec, "Segundos de espera entre lotes de áudio")
 	procRetries := flag.Int("proc-retries", processor.DefaultProcRetries, "Número de tentativas do processador OpenRouter")
 	chunkSeconds := flag.Int("chunk-seconds", 600, "Duração de cada chunk de áudio em segundos")
 	prompt := flag.String("prompt", "", "Prompt do sistema para processar as transcrições (opcional)")
@@ -138,6 +139,9 @@ func main() {
 	whisperModel := flag.String("whisper-model", transcriber.DefaultWhisperModel, "Modelo Whisper local (tiny/base/small/medium/large)")
 	whisperFP16 := flag.Bool("whisper-fp16", true, "Usar FP16 no Whisper local (desative para GPUs antigas)")
 	flag.Parse()
+	if *concurrency < 1 || *concurrency > transcriber.MaxConcurrency {
+		log.Fatalf("--concurrency deve estar entre 1 e %d", transcriber.MaxConcurrency)
+	}
 
 	if err := os.MkdirAll("output", 0755); err != nil {
 		log.Fatal("Erro ao criar pasta output:", err)
@@ -194,7 +198,7 @@ func main() {
 			var transcripts []string
 			for i, video := range videos {
 				fmt.Printf("\n[%d/%d] Transcrevendo: %s\n", i+1, len(videos), video.Title)
-				texto, err := transcribeVideo(video.URL, video.Title, *noGroq, *groqRetries, *groqWait, *chunkDelay, *chunkSeconds, *whisperModel, *whisperFP16)
+				texto, err := transcribeVideo(video.URL, video.Title, *noGroq, *groqRetries, *groqWait, *chunkDelay, *chunkSeconds, *whisperModel, *whisperFP16, *concurrency)
 				if err != nil {
 					log.Printf("Erro ao transcrever %q: %v. Pulando...\n", video.Title, err)
 					continue
@@ -218,7 +222,7 @@ func main() {
 		} else {
 			for i, video := range videos {
 				fmt.Printf("\n[%d/%d]\n", i+1, len(videos))
-				if err := processVideo(video.URL, video.Title, *noGroq, *groqRetries, *groqWait, *chunkDelay, *procRetries, *chunkSeconds, *prompt, *whisperModel, *whisperFP16); err != nil {
+				if err := processVideo(video.URL, video.Title, *noGroq, *groqRetries, *groqWait, *chunkDelay, *procRetries, *chunkSeconds, *prompt, *whisperModel, *whisperFP16, *concurrency); err != nil {
 					log.Printf("Erro ao processar %q: %v. Pulando...\n", video.Title, err)
 					continue
 				}
@@ -237,7 +241,7 @@ func main() {
 			title = entrada
 		}
 
-		if err := processVideo(entrada, title, *noGroq, *groqRetries, *groqWait, *chunkDelay, *procRetries, *chunkSeconds, *prompt, *whisperModel, *whisperFP16); err != nil {
+		if err := processVideo(entrada, title, *noGroq, *groqRetries, *groqWait, *chunkDelay, *procRetries, *chunkSeconds, *prompt, *whisperModel, *whisperFP16, *concurrency); err != nil {
 			log.Fatal(err)
 		}
 	}
